@@ -24,7 +24,14 @@ const WALLET_OPERATION_TIMEOUT_MS = 120_000
 const MAX_RETRIES = 3
 const INITIAL_RETRY_DELAY_MS = 500
 
+// Enable debug logging for retries (set via localStorage or env)
+const DEBUG_RETRIES =
+  typeof window !== 'undefined' &&
+  typeof localStorage !== 'undefined' &&
+  localStorage.getItem('MINIAPP_DEBUG_RETRIES') === 'true'
+
 // Methods that require user interaction and should have longer timeout
+// These methods should NOT be retried to prevent duplicate transactions
 const USER_INTERACTION_METHODS = new Set([
   'eth_sendTransaction',
   'eth_signTransaction',
@@ -38,13 +45,24 @@ const USER_INTERACTION_METHODS = new Set([
   'wallet_addEthereumChain',
 ])
 
+// Connection methods that prompt user but are safe to retry (not transactions)
+const CONNECTION_METHODS = new Set([
+  'eth_requestAccounts',
+  'wallet_requestPermissions',
+])
+
 // Error patterns that indicate transient failures worth retrying (#639)
+// These are typically host communication issues that resolve on retry
 const TRANSIENT_ERROR_PATTERNS = [
   /origin not allowed/i,
   /wallets:connect/i,
   /connection.*timeout/i,
   /failed to connect/i,
   /provider not ready/i,
+  /not initialized/i,
+  /disconnected/i,
+  /network error/i,
+  /request failed/i,
 ]
 
 /**
@@ -166,12 +184,18 @@ const providerConfig = {
     const method = args.method
 
     // Determine timeout based on method type
-    // User interaction methods get longer timeout, others get shorter
+    // User interaction and connection methods get longer timeout
     const isUserInteraction = USER_INTERACTION_METHODS.has(method)
-    const timeoutMs = isUserInteraction ? WALLET_OPERATION_TIMEOUT_MS : 30_000
+    const isConnection = CONNECTION_METHODS.has(method)
+    const timeoutMs =
+      isUserInteraction || isConnection ? WALLET_OPERATION_TIMEOUT_MS : 30_000
 
-    // Only retry for non-user-interaction methods to avoid duplicate txs
-    const maxRetries = isUserInteraction ? 1 : MAX_RETRIES
+    // Retry logic:
+    // - User interaction methods (signing/transactions): NO retry (prevent duplicates)
+    // - Connection methods (eth_requestAccounts): CAN retry (safe, no tx)
+    // - Read methods (eth_call, etc.): CAN retry
+    const canRetry = !isUserInteraction || isConnection
+    const maxRetries = canRetry ? MAX_RETRIES : 1
     let lastError: unknown
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -192,6 +216,12 @@ const providerConfig = {
         // Retry transient errors with exponential backoff (#639)
         if (isTransientError(e) && attempt < maxRetries) {
           const retryDelay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt - 1)
+          if (DEBUG_RETRIES) {
+            console.debug(
+              `[miniapp-sdk] Retry ${attempt}/${maxRetries} for ${method} ` +
+                `in ${retryDelay}ms: ${e instanceof Error ? e.message : e}`,
+            )
+          }
           await delay(retryDelay)
           continue
         }
