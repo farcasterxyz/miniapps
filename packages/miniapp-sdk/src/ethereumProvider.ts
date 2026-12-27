@@ -17,6 +17,87 @@ import { miniAppHost } from './miniAppHost.ts'
 const emitter = Provider.createEmitter()
 const store = RpcRequest.createStore()
 
+// Timeout for wallet operations (2 minutes for user to approve)
+const WALLET_OPERATION_TIMEOUT_MS = 120_000
+
+// Retry configuration for transient failures (#639)
+const MAX_RETRIES = 3
+const INITIAL_RETRY_DELAY_MS = 500
+
+// Methods that require user interaction and should have longer timeout
+const USER_INTERACTION_METHODS = new Set([
+  'eth_sendTransaction',
+  'eth_signTransaction',
+  'eth_sign',
+  'personal_sign',
+  'eth_signTypedData',
+  'eth_signTypedData_v3',
+  'eth_signTypedData_v4',
+  'wallet_sendCalls',
+  'wallet_switchEthereumChain',
+  'wallet_addEthereumChain',
+])
+
+// Error patterns that indicate transient failures worth retrying (#639)
+const TRANSIENT_ERROR_PATTERNS = [
+  /origin not allowed/i,
+  /wallets:connect/i,
+  /connection.*timeout/i,
+  /failed to connect/i,
+  /provider not ready/i,
+]
+
+/**
+ * Checks if an error is a transient failure that should be retried.
+ * These are typically connection/origin issues that resolve on retry.
+ */
+function isTransientError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const message = error.message || ''
+  return TRANSIENT_ERROR_PATTERNS.some((pattern) => pattern.test(message))
+}
+
+/**
+ * Delays execution for the specified milliseconds.
+ */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Wraps a promise with a timeout that rejects if the operation takes too long.
+ * This is especially important for wallet operations where the host may not
+ * properly return a response after user interaction.
+ */
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  method?: string,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new Provider.ProviderRpcError(
+          -32603,
+          `Wallet operation timed out after ${timeoutMs / 1000}s. ` +
+            `The transaction may still be pending - check your wallet or block explorer. ` +
+            (method ? `Method: ${method}` : ''),
+        ),
+      )
+    }, timeoutMs)
+
+    promise
+      .then((result) => {
+        clearTimeout(timer)
+        resolve(result)
+      })
+      .catch((error) => {
+        clearTimeout(timer)
+        reject(error)
+      })
+  })
+}
+
 type GenericProviderRpcError = {
   code: number
   details?: string
@@ -45,41 +126,92 @@ function toProviderRpcError({
   }
 }
 
+/**
+ * Executes a single provider request attempt with timeout.
+ */
+async function executeRequest(
+  request: ReturnType<typeof store.prepare>,
+  method: string,
+  timeoutMs: number,
+): Promise<unknown> {
+  try {
+    const responsePromise = miniAppHost
+      .ethProviderRequestV2(request)
+      .then((res) => RpcResponse.parse(res, { request, raw: true }))
+
+    const response = await withTimeout(responsePromise, timeoutMs, method)
+
+    if (response.error) {
+      throw toProviderRpcError(response.error)
+    }
+
+    return response.result
+  } catch (e) {
+    // ethProviderRequestV2 not supported, fall back to v1
+    if (
+      e instanceof Error &&
+      e.message.match(/cannot read property 'apply'/i)
+    ) {
+      const v1Promise = miniAppHost.ethProviderRequest(request)
+      return await withTimeout(v1Promise, timeoutMs, method)
+    }
+    throw e
+  }
+}
+
 const providerConfig = {
   ...emitter,
   async request(args) {
     const request = store.prepare(args)
+    const method = args.method
 
-    try {
-      const response = await miniAppHost
-        .ethProviderRequestV2(request)
-        .then((res) => RpcResponse.parse(res, { request, raw: true }))
+    // Determine timeout based on method type
+    // User interaction methods get longer timeout, others get shorter
+    const isUserInteraction = USER_INTERACTION_METHODS.has(method)
+    const timeoutMs = isUserInteraction ? WALLET_OPERATION_TIMEOUT_MS : 30_000
 
-      if (response.error) {
-        throw toProviderRpcError(response.error)
+    // Only retry for non-user-interaction methods to avoid duplicate txs
+    const maxRetries = isUserInteraction ? 1 : MAX_RETRIES
+    let lastError: unknown
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        return await executeRequest(request, method, timeoutMs)
+      } catch (e) {
+        lastError = e
+
+        // Don't retry if user rejected or it's a known RPC error
+        if (
+          e instanceof Provider.UserRejectedRequestError ||
+          e instanceof Provider.ProviderRpcError ||
+          e instanceof RpcResponse.BaseError
+        ) {
+          throw e
+        }
+
+        // Retry transient errors with exponential backoff (#639)
+        if (isTransientError(e) && attempt < maxRetries) {
+          const retryDelay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt - 1)
+          await delay(retryDelay)
+          continue
+        }
+
+        // No more retries - throw the error
+        break
       }
-
-      return response.result
-    } catch (e) {
-      // ethProviderRequestV2 not supported, fall back to v1
-      if (
-        e instanceof Error &&
-        e.message.match(/cannot read property 'apply'/i)
-      ) {
-        return await miniAppHost.ethProviderRequest(request)
-      }
-
-      if (
-        e instanceof Provider.ProviderRpcError ||
-        e instanceof RpcResponse.BaseError
-      ) {
-        throw e
-      }
-
-      throw new RpcResponse.InternalError({
-        message: e instanceof Error ? e.message : undefined,
-      })
     }
+
+    // Convert final error to appropriate type
+    if (
+      lastError instanceof Provider.ProviderRpcError ||
+      lastError instanceof RpcResponse.BaseError
+    ) {
+      throw lastError
+    }
+
+    throw new RpcResponse.InternalError({
+      message: lastError instanceof Error ? lastError.message : undefined,
+    })
   },
 } satisfies Parameters<typeof Provider.from>[0]
 
