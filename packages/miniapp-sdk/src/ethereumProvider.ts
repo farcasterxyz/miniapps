@@ -17,21 +17,34 @@ import { miniAppHost } from './miniAppHost.ts'
 const emitter = Provider.createEmitter()
 const store = RpcRequest.createStore()
 
+// ============================================================
+// CONFIGURATION
+// ============================================================
+
 // Timeout for wallet operations (2 minutes for user to approve)
 const WALLET_OPERATION_TIMEOUT_MS = 120_000
 
 // Retry configuration for transient failures (#639)
 const MAX_RETRIES = 3
-const INITIAL_RETRY_DELAY_MS = 500
+const MAX_CONNECTION_RETRIES = 5 // More retries for connection methods
+const INITIAL_RETRY_DELAY_MS = 300 // Start faster
+const MAX_RETRY_DELAY_MS = 4000 // Cap the delay
 
-// Enable debug logging for retries (set via localStorage or env)
-const DEBUG_RETRIES =
+// Host readiness configuration
+const HOST_READY_TIMEOUT_MS = 5000
+const HOST_READY_CHECK_INTERVAL_MS = 100
+
+// Enable debug logging (set via localStorage)
+const DEBUG =
   typeof window !== 'undefined' &&
   typeof localStorage !== 'undefined' &&
-  localStorage.getItem('MINIAPP_DEBUG_RETRIES') === 'true'
+  localStorage.getItem('MINIAPP_DEBUG') === 'true'
 
-// Methods that require user interaction and should have longer timeout
-// These methods should NOT be retried to prevent duplicate transactions
+// ============================================================
+// METHOD CLASSIFICATIONS
+// ============================================================
+
+// Methods that require user interaction - should NOT be retried (prevent duplicates)
 const USER_INTERACTION_METHODS = new Set([
   'eth_sendTransaction',
   'eth_signTransaction',
@@ -45,17 +58,45 @@ const USER_INTERACTION_METHODS = new Set([
   'wallet_addEthereumChain',
 ])
 
-// Connection methods that prompt user but are safe to retry (not transactions)
+// Connection methods - safe to retry with more attempts
 const CONNECTION_METHODS = new Set([
   'eth_requestAccounts',
   'wallet_requestPermissions',
+  'eth_accounts',
+  'eth_chainId',
 ])
 
-// Error patterns that indicate transient failures worth retrying (#639)
-// These are typically host communication issues that resolve on retry
+// Read-only methods - safe to retry
+const READ_METHODS = new Set([
+  'eth_call',
+  'eth_estimateGas',
+  'eth_getBalance',
+  'eth_getCode',
+  'eth_getStorageAt',
+  'eth_getTransactionCount',
+  'eth_getBlockByNumber',
+  'eth_getBlockByHash',
+  'eth_getTransactionByHash',
+  'eth_getTransactionReceipt',
+  'eth_blockNumber',
+  'eth_gasPrice',
+  'eth_feeHistory',
+  'net_version',
+])
+
+// ============================================================
+// ERROR PATTERNS (#639)
+// ============================================================
+
+// Transient errors that should be retried
 const TRANSIENT_ERROR_PATTERNS = [
+  // iOS specific
   /origin not allowed/i,
+  /not allowed by access control/i,
+  // Android specific
   /wallets:connect/i,
+  /wallet.*connect.*timeout/i,
+  // General connection issues
   /connection.*timeout/i,
   /failed to connect/i,
   /provider not ready/i,
@@ -63,30 +104,161 @@ const TRANSIENT_ERROR_PATTERNS = [
   /disconnected/i,
   /network error/i,
   /request failed/i,
+  /host not ready/i,
+  /communication error/i,
+  /postMessage failed/i,
+  /channel closed/i,
+  // Comlink errors
+  /cannot read property/i,
+  /proxy has been released/i,
 ]
 
+// Permanent errors that should NOT be retried
+const PERMANENT_ERROR_PATTERNS = [
+  /user rejected/i,
+  /user denied/i,
+  /user cancelled/i,
+  /unauthorized/i,
+  /unsupported method/i,
+  /invalid params/i,
+  /method not found/i,
+]
+
+// ============================================================
+// CONNECTION STATE TRACKING
+// ============================================================
+
+let hostReady = false
+let lastSuccessfulRequest = 0
+let consecutiveFailures = 0
+const CONNECTION_STALE_MS = 30_000 // Consider connection stale after 30s of no activity
+
 /**
- * Checks if an error is a transient failure that should be retried.
- * These are typically connection/origin issues that resolve on retry.
+ * Check if connection might be stale and need refresh
  */
-function isTransientError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  const message = error.message || ''
-  return TRANSIENT_ERROR_PATTERNS.some((pattern) => pattern.test(message))
+function isConnectionStale(): boolean {
+  if (!hostReady) return true
+  if (consecutiveFailures >= 2) return true
+  if (Date.now() - lastSuccessfulRequest > CONNECTION_STALE_MS) return true
+  return false
 }
 
 /**
- * Delays execution for the specified milliseconds.
+ * Mark connection as healthy after successful request
  */
+function markConnectionHealthy(): void {
+  hostReady = true
+  lastSuccessfulRequest = Date.now()
+  consecutiveFailures = 0
+}
+
+/**
+ * Mark connection failure
+ */
+function markConnectionFailed(): void {
+  consecutiveFailures++
+}
+
+// ============================================================
+// ERROR CLASSIFICATION
+// ============================================================
+
+function isTransientError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const message = error.message || ''
+
+  // Check if it's a permanent error first
+  if (PERMANENT_ERROR_PATTERNS.some((p) => p.test(message))) {
+    return false
+  }
+
+  return TRANSIENT_ERROR_PATTERNS.some((p) => p.test(message))
+}
+
+function isPermanentError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const message = error.message || ''
+  return PERMANENT_ERROR_PATTERNS.some((p) => p.test(message))
+}
+
+// ============================================================
+// UTILITY FUNCTIONS
+// ============================================================
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 /**
- * Wraps a promise with a timeout that rejects if the operation takes too long.
- * This is especially important for wallet operations where the host may not
- * properly return a response after user interaction.
+ * Calculate retry delay with exponential backoff and jitter
  */
+function getRetryDelay(attempt: number): number {
+  // Exponential backoff: 300ms, 600ms, 1200ms, 2400ms, capped at 4000ms
+  const baseDelay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt - 1)
+  const cappedDelay = Math.min(baseDelay, MAX_RETRY_DELAY_MS)
+  // Add jitter (±25%) to avoid thundering herd
+  const jitter = cappedDelay * 0.25 * (Math.random() * 2 - 1)
+  return Math.round(cappedDelay + jitter)
+}
+
+function log(message: string, ...args: unknown[]): void {
+  if (DEBUG) {
+    console.debug(`[miniapp-sdk] ${message}`, ...args)
+  }
+}
+
+// ============================================================
+// HOST READINESS CHECK
+// ============================================================
+
+let hostReadyPromise: Promise<boolean> | null = null
+
+/**
+ * Wait for the host to be ready before making requests.
+ * This helps with #639 where requests fail because host isn't initialized.
+ */
+async function waitForHostReady(): Promise<boolean> {
+  if (hostReady) return true
+
+  // Reuse existing promise if already waiting
+  if (hostReadyPromise) return hostReadyPromise
+
+  hostReadyPromise = (async () => {
+    const startTime = Date.now()
+
+    while (Date.now() - startTime < HOST_READY_TIMEOUT_MS) {
+      try {
+        // Try to get capabilities as a readiness check
+        await Promise.race([
+          miniAppHost.getCapabilities(),
+          delay(HOST_READY_CHECK_INTERVAL_MS * 3).then(() => {
+            throw new Error('timeout')
+          }),
+        ])
+        hostReady = true
+        log('Host ready')
+        return true
+      } catch {
+        // Host not ready yet, wait and retry
+        await delay(HOST_READY_CHECK_INTERVAL_MS)
+      }
+    }
+
+    log('Host readiness check timed out, proceeding anyway')
+    return false
+  })()
+
+  try {
+    return await hostReadyPromise
+  } finally {
+    hostReadyPromise = null
+  }
+}
+
+// ============================================================
+// TIMEOUT WRAPPER
+// ============================================================
+
 function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -98,7 +270,7 @@ function withTimeout<T>(
         new Provider.ProviderRpcError(
           -32603,
           `Wallet operation timed out after ${timeoutMs / 1000}s. ` +
-            `The transaction may still be pending - check your wallet or block explorer. ` +
+            `The transaction may still be pending - check your wallet. ` +
             (method ? `Method: ${method}` : ''),
         ),
       )
@@ -115,6 +287,10 @@ function withTimeout<T>(
       })
   })
 }
+
+// ============================================================
+// ERROR CONVERSION
+// ============================================================
 
 type GenericProviderRpcError = {
   code: number
@@ -144,9 +320,10 @@ function toProviderRpcError({
   }
 }
 
-/**
- * Executes a single provider request attempt with timeout.
- */
+// ============================================================
+// REQUEST EXECUTION
+// ============================================================
+
 async function executeRequest(
   request: ReturnType<typeof store.prepare>,
   method: string,
@@ -177,56 +354,96 @@ async function executeRequest(
   }
 }
 
+// ============================================================
+// PROVIDER CONFIGURATION
+// ============================================================
+
 const providerConfig = {
   ...emitter,
   async request(args) {
     const request = store.prepare(args)
     const method = args.method
 
-    // Determine timeout based on method type
-    // User interaction and connection methods get longer timeout
+    // Classify the method
     const isUserInteraction = USER_INTERACTION_METHODS.has(method)
     const isConnection = CONNECTION_METHODS.has(method)
+    const isRead = READ_METHODS.has(method)
+
+    // Determine timeout
     const timeoutMs =
       isUserInteraction || isConnection ? WALLET_OPERATION_TIMEOUT_MS : 30_000
 
-    // Retry logic:
-    // - User interaction methods (signing/transactions): NO retry (prevent duplicates)
-    // - Connection methods (eth_requestAccounts): CAN retry (safe, no tx)
-    // - Read methods (eth_call, etc.): CAN retry
-    const canRetry = !isUserInteraction || isConnection
-    const maxRetries = canRetry ? MAX_RETRIES : 1
+    // Determine retry strategy
+    // - User interaction (signing): NO retry
+    // - Connection methods: MORE retries (they're critical for startup)
+    // - Read methods: Normal retries
+    // - Unknown methods: Normal retries (assume safe)
+    let maxRetries: number
+    if (isUserInteraction && !isConnection) {
+      maxRetries = 1 // No retry for transactions
+    } else if (isConnection) {
+      maxRetries = MAX_CONNECTION_RETRIES // More retries for connection
+    } else {
+      maxRetries = MAX_RETRIES
+    }
+
+    // For connection methods or when connection seems stale, wait for host
+    if (isConnection || isConnectionStale()) {
+      await waitForHostReady()
+    }
+
     let lastError: unknown
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        return await executeRequest(request, method, timeoutMs)
+        const result = await executeRequest(request, method, timeoutMs)
+        markConnectionHealthy()
+        return result
       } catch (e) {
         lastError = e
+        markConnectionFailed()
 
-        // Don't retry if user rejected or it's a known RPC error
+        // Don't retry if user rejected
+        if (e instanceof Provider.UserRejectedRequestError) {
+          throw e
+        }
+
+        // Don't retry known permanent errors
+        if (isPermanentError(e)) {
+          log(`Permanent error for ${method}, not retrying:`, e)
+          throw e
+        }
+
+        // Don't retry other provider RPC errors (they're usually permanent)
         if (
-          e instanceof Provider.UserRejectedRequestError ||
           e instanceof Provider.ProviderRpcError ||
           e instanceof RpcResponse.BaseError
         ) {
           throw e
         }
 
-        // Retry transient errors with exponential backoff (#639)
-        if (isTransientError(e) && attempt < maxRetries) {
-          const retryDelay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt - 1)
-          if (DEBUG_RETRIES) {
-            console.debug(
-              `[miniapp-sdk] Retry ${attempt}/${maxRetries} for ${method} ` +
-                `in ${retryDelay}ms: ${e instanceof Error ? e.message : e}`,
-            )
+        // Check if we should retry
+        const shouldRetry = isTransientError(e) && attempt < maxRetries
+
+        if (shouldRetry) {
+          const retryDelay = getRetryDelay(attempt)
+          log(
+            `Retry ${attempt}/${maxRetries} for ${method} in ${retryDelay}ms:`,
+            e instanceof Error ? e.message : e,
+          )
+
+          // On connection errors, try to re-establish host readiness
+          if (isConnection || attempt >= 2) {
+            hostReady = false
+            await waitForHostReady()
           }
+
           await delay(retryDelay)
           continue
         }
 
-        // No more retries - throw the error
+        // No more retries
+        log(`All retries exhausted for ${method}:`, e)
         break
       }
     }
@@ -248,6 +465,10 @@ const providerConfig = {
 export const ethereumProvider: ReturnType<typeof Provider.from> =
   Provider.from(providerConfig)
 
+// ============================================================
+// PUBLIC API
+// ============================================================
+
 export async function getEthereumProvider(): Promise<
   Provider.Provider | undefined
 > {
@@ -257,17 +478,18 @@ export async function getEthereumProvider(): Promise<
       !capabilities.includes('wallet.getEthereumProvider') &&
       !capabilities.includes('wallet.getEvmProvider' as MiniAppHostCapability)
     ) {
-      // We used getEvmProvider for a short period before getEthereumProvider.
-      // In case we're talking to an old host, we check the old key.
       return undefined
     }
     return ethereumProvider
   } catch {
-    // If this is an old frame host that doesn't support getCapabilities,
-    // getEthereumProvider will assume that it's supported
+    // If getCapabilities fails, assume provider is supported
     return ethereumProvider
   }
 }
+
+// ============================================================
+// EIP-6963 PROVIDER ANNOUNCEMENT
+// ============================================================
 
 function announceEvmProvider(
   detail: AnnounceProviderParameters,
@@ -284,14 +506,17 @@ function announceEvmProvider(
   return () => window.removeEventListener('eip6963:requestProvider', handler)
 }
 
+// ============================================================
+// EVENT LISTENERS
+// ============================================================
+
 // Required to pass SSR
 if (typeof document !== 'undefined') {
-  // forward eip6963:requestProvider events to the host
   document.addEventListener('eip6963:requestProvider', () => {
     miniAppHost.eip6963RequestProvider()
   })
 
-  // react native webview events
+  // React Native WebView events
   document.addEventListener('FarcasterFrameEthProviderEvent', (event) => {
     if (event instanceof MessageEvent) {
       const ethProviderEvent = event.data as EthProviderWireEvent
@@ -315,12 +540,11 @@ if (typeof document !== 'undefined') {
 
 // Required to pass SSR
 if (typeof window !== 'undefined') {
-  // forward eip6963:requestProvider events to the host
   window.addEventListener('eip6963:requestProvider', () => {
     miniAppHost.eip6963RequestProvider()
   })
 
-  // web events
+  // Web events
   window.addEventListener('message', (event) => {
     if (event instanceof MessageEvent) {
       if (event.data.type === 'frameEthProviderEvent') {
