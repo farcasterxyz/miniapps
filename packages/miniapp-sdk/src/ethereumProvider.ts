@@ -88,15 +88,16 @@ const READ_METHODS = new Set([
 // ERROR PATTERNS (#639)
 // ============================================================
 
-// Transient errors that should be retried
-const TRANSIENT_ERROR_PATTERNS = [
-  // iOS specific
+// Transient INFRASTRUCTURE errors - happen BEFORE user sees anything
+// These are safe to retry even for signing methods
+const TRANSIENT_INFRASTRUCTURE_PATTERNS = [
+  // iOS specific - WebView not fully initialized
   /origin not allowed/i,
   /not allowed by access control/i,
-  // Android specific
+  // Android specific - wallet connection not established
   /wallets:connect/i,
   /wallet.*connect.*timeout/i,
-  // General connection issues
+  // General connection/init issues
   /connection.*timeout/i,
   /failed to connect/i,
   /provider not ready/i,
@@ -111,9 +112,11 @@ const TRANSIENT_ERROR_PATTERNS = [
   // Comlink errors
   /cannot read property/i,
   /proxy has been released/i,
+  // RPC internal errors that indicate infrastructure issues
+  /-32603/i, // Internal error code often used for infra issues
 ]
 
-// Permanent errors that should NOT be retried
+// Permanent errors that should NEVER be retried
 const PERMANENT_ERROR_PATTERNS = [
   /user rejected/i,
   /user denied/i,
@@ -122,6 +125,10 @@ const PERMANENT_ERROR_PATTERNS = [
   /unsupported method/i,
   /invalid params/i,
   /method not found/i,
+  /insufficient funds/i,
+  /nonce too low/i,
+  /already known/i,
+  /replacement.*underpriced/i,
 ]
 
 // ============================================================
@@ -163,21 +170,40 @@ function markConnectionFailed(): void {
 // ERROR CLASSIFICATION
 // ============================================================
 
-function isTransientError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  const message = error.message || ''
+/**
+ * Extract error message from various error types
+ */
+function getErrorMessage(error: unknown): string {
+  if (error instanceof Provider.ProviderRpcError) {
+    return `${error.code} ${error.message || ''}`
+  }
+  if (error instanceof Error) {
+    return error.message || ''
+  }
+  return String(error)
+}
 
-  // Check if it's a permanent error first
+/**
+ * Check if error is a transient infrastructure issue.
+ * These errors happen BEFORE the user sees any wallet UI,
+ * so they're safe to retry even for signing methods.
+ */
+function isTransientInfrastructureError(error: unknown): boolean {
+  const message = getErrorMessage(error)
+
+  // Permanent errors take precedence
   if (PERMANENT_ERROR_PATTERNS.some((p) => p.test(message))) {
     return false
   }
 
-  return TRANSIENT_ERROR_PATTERNS.some((p) => p.test(message))
+  return TRANSIENT_INFRASTRUCTURE_PATTERNS.some((p) => p.test(message))
 }
 
+/**
+ * Check if error is permanent and should never be retried
+ */
 function isPermanentError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  const message = error.message || ''
+  const message = getErrorMessage(error)
   return PERMANENT_ERROR_PATTERNS.some((p) => p.test(message))
 }
 
@@ -367,24 +393,19 @@ const providerConfig = {
     // Classify the method
     const isUserInteraction = USER_INTERACTION_METHODS.has(method)
     const isConnection = CONNECTION_METHODS.has(method)
-    const isRead = READ_METHODS.has(method)
 
     // Determine timeout
     const timeoutMs =
       isUserInteraction || isConnection ? WALLET_OPERATION_TIMEOUT_MS : 30_000
 
-    // Determine retry strategy
-    // - User interaction (signing): NO retry
-    // - Connection methods: MORE retries (they're critical for startup)
-    // - Read methods: Normal retries
-    // - Unknown methods: Normal retries (assume safe)
+    // Determine BASE retry count by method type
+    // Note: For user interaction methods, we still allow retries for
+    // infrastructure errors that happen BEFORE the user sees anything
     let maxRetries: number
-    if (isUserInteraction && !isConnection) {
-      maxRetries = 1 // No retry for transactions
-    } else if (isConnection) {
-      maxRetries = MAX_CONNECTION_RETRIES // More retries for connection
+    if (isConnection) {
+      maxRetries = MAX_CONNECTION_RETRIES // Critical for startup
     } else {
-      maxRetries = MAX_RETRIES
+      maxRetries = MAX_RETRIES // Same for all other methods initially
     }
 
     // For connection methods or when connection seems stale, wait for host
@@ -403,52 +424,57 @@ const providerConfig = {
         lastError = e
         markConnectionFailed()
 
-        // Don't retry if user rejected
+        // === NEVER RETRY: User explicitly rejected ===
         if (e instanceof Provider.UserRejectedRequestError) {
           throw e
         }
 
-        // Don't retry known permanent errors
+        // === NEVER RETRY: Known permanent errors ===
         if (isPermanentError(e)) {
           log(`Permanent error for ${method}, not retrying:`, e)
           throw e
         }
 
-        // Don't retry other provider RPC errors (they're usually permanent)
-        if (
-          e instanceof Provider.ProviderRpcError ||
-          e instanceof RpcResponse.BaseError
-        ) {
+        // === CHECK: Is this a transient infrastructure error? ===
+        // These errors (origin not allowed, wallets:connect, etc.) happen
+        // BEFORE the user sees any wallet UI, so safe to retry even for
+        // signing methods like eth_signTypedData_v4 (#639)
+        const isInfraError = isTransientInfrastructureError(e)
+
+        // For user interaction methods (signing), ONLY retry infra errors
+        // This prevents duplicate transaction prompts while still recovering
+        // from "origin not allowed" and "wallets:connect" failures
+        if (isUserInteraction && !isInfraError) {
+          log(`Non-infrastructure error for ${method}, not retrying:`, e)
           throw e
         }
 
-        // Check if we should retry
-        const shouldRetry = isTransientError(e) && attempt < maxRetries
+        // === RETRY LOGIC ===
+        const hasRetriesLeft = attempt < maxRetries
+        const shouldRetry = isInfraError && hasRetriesLeft
 
         if (shouldRetry) {
           const retryDelay = getRetryDelay(attempt)
           log(
             `Retry ${attempt}/${maxRetries} for ${method} in ${retryDelay}ms:`,
-            e instanceof Error ? e.message : e,
+            getErrorMessage(e),
           )
 
-          // On connection errors, try to re-establish host readiness
-          if (isConnection || attempt >= 2) {
-            hostReady = false
-            await waitForHostReady()
-          }
+          // Reset host readiness to force re-check
+          hostReady = false
+          await waitForHostReady()
 
           await delay(retryDelay)
           continue
         }
 
-        // No more retries
-        log(`All retries exhausted for ${method}:`, e)
+        // No more retries available
+        log(`All retries exhausted for ${method}:`, getErrorMessage(e))
         break
       }
     }
 
-    // Convert final error to appropriate type
+    // Return the final error in appropriate format
     if (
       lastError instanceof Provider.ProviderRpcError ||
       lastError instanceof RpcResponse.BaseError
