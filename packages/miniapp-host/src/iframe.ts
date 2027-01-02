@@ -18,7 +18,7 @@ export function createIframeEndpoint({
 }): HostEndpoint {
   return {
     // when is contentWindow null
-    ...Comlink.windowEndpoint(iframe.contentWindow!),
+    ...Comlink.windowEndpoint(iframe.contentWindow!, globalThis, targetOrigin),
     emit: (event) => {
       if (debug) {
         console.debug('frameEvent', event)
